@@ -143,6 +143,7 @@
 // ============================================================
 const Q = new URLSearchParams(location.search);
 const TEST = Q.get('test') === '1';
+const TEST_NO_CAM = TEST && Q.get('cam') !== '1';
 const $ = id => document.getElementById(id);
 const canvas = $('game'), ctx = canvas.getContext('2d');
 let W = 0, H = 0;
@@ -154,93 +155,313 @@ function toast(msg, ms=2600){ const t=$('toast'); t.textContent=msg; t.classList
 
 // ============================ BEAT DETECTION ============================
 // BEATDETECT-BEGIN
-function detectBeatsOffline(samples, sampleRate){
-  const cutoff = 180, rc = 1/(2*Math.PI*cutoff), dt = 1/sampleRate, alpha = dt/(rc+dt);
-  const lp = new Float32Array(samples.length); let y = 0;
-  for(let i=0;i<samples.length;i++){ y += alpha*(samples[i]-y); lp[i]=y; }
-  const hop=256, win=1024;
-  const N = Math.max(0, Math.floor((lp.length-win)/hop));
-  const E = new Float32Array(N);
-  for(let i=0;i<N;i++){ let e=0; const s=i*hop;
-    for(let j=0;j<win;j+=2){ const v=lp[s+j]; e+=v*v; } E[i]=e/(win/2); }
-  const F = new Float32Array(N);
-  for(let i=1;i<N;i++) F[i]=Math.max(0, E[i]-E[i-1]);
-  const beats=[]; const frameT=hop/sampleRate; const hist=[]; let lastT=-10;
-  let histSum=0;
-  for(let i=1;i<N;i++){
-    const t=i*frameT, v=F[i];
-    while(hist.length && hist[0].t < t-1.0){ histSum-=hist[0].v; hist.shift(); }
-    const avg = hist.length ? histSum/hist.length : 0;
-    if(v > avg*1.5 && v > 1e-7 && t-lastT > 0.25 && F[i]>=F[i-1] && (i+1>=N || F[i]>=F[i+1])){
-      beats.push(t); lastT=t;
-    }
-    hist.push({t,v}); histSum+=v;
+function analyzeBeatMap(samples, sampleRate){
+  // Two bands, because a phone speaker barely reproduces bass: the kick lives
+  // in the low band, snares/claps/hats in the high band. A beat map built from
+  // both survives being heard through a phone, which is how this game is used.
+  const cutoff = 200, rc = 1/(2*Math.PI*cutoff), dt = 1/sampleRate, a = dt/(rc+dt);
+  const n = samples.length;
+  const lo = new Float32Array(n), hi = new Float32Array(n);
+  let y = 0;
+  for(let i=0;i<n;i++){ y += a*(samples[i]-y); lo[i] = y; hi[i] = samples[i]-y; }
+  const hop = Math.max(1, Math.round(sampleRate*0.01));
+  const win = Math.max(2, Math.round(sampleRate*0.04));
+  const N = Math.max(0, Math.floor((n-win)/hop));
+  const frameT = hop/sampleRate;
+  const Elo = new Float32Array(N), Ehi = new Float32Array(N);
+  for(let i=0;i<N;i++){
+    let e1=0, e2=0, s=i*hop;
+    for(let j=0;j<win;j++){ const v1=lo[s+j], v2=hi[s+j]; e1+=v1*v1; e2+=v2*v2; }
+    Elo[i]=Math.sqrt(e1/win); Ehi[i]=Math.sqrt(e2/win);
   }
-  const iv=[]; for(let i=1;i<beats.length;i++) iv.push(beats[i]-beats[i-1]);
-  iv.sort((a,b)=>a-b);
-  let bpm=0;
-  if(iv.length){ let med=iv[Math.floor(iv.length/2)];
-    // fold into the 50-200 BPM band so slow songs stay slow
-    while(med<60/200) med*=2; while(med>60/50) med/=2; bpm=Math.round(60/med); }
-  // Per-frame song intensity in [0,1]: local tempo (beat density) + local energy
-  // vs the song's median. This, not single beats, drives how many fruits spawn.
-  // section energy: E smoothed over ~2s, so silence between beats does not
-  // zero the reference; normalized by the song's median section energy
-  const k2=Math.max(1,Math.round(2/frameT));
-  const Esec=new Float32Array(N); { let r2=0; const q=[];
+  // onset strength: positive energy difference, both bands
+  const F = new Float32Array(N);
+  for(let i=1;i<N;i++) F[i] = Math.max(0,Elo[i]-Elo[i-1]) + 0.7*Math.max(0,Ehi[i]-Ehi[i-1]);
+  // onset candidates: local maxima over a self-tuning threshold
+  const onsets = [];
+  const W = Math.max(6, Math.round(1.0/frameT));
+  let sum=0, sq=0; const ring=[];
+  for(let i=1;i<N-1;i++){
+    ring.push(F[i]); sum+=F[i]; sq+=F[i]*F[i];
+    if(ring.length>W){ const o=ring.shift(); sum-=o; sq-=o*o; }
+    const m=ring.length, mean=sum/m, sd=Math.sqrt(Math.max(0,sq/m-mean*mean));
+    const thr = mean + Math.max(sd*1.1, mean*0.6);
+    if(F[i]>thr && F[i]>=F[i-1] && F[i]>F[i+1]){
+      const t=i*frameT, last=onsets[onsets.length-1];
+      if(last && t-last.t < 0.12){ if(F[i]>last.w){ last.t=t; last.w=F[i]; } }
+      else onsets.push({t, w:F[i]});
+    }
+  }
+  const empty = {beats:[], bpm:0, intensity:new Float32Array(0), intensityStep:frameT, period:0, phase:0};
+  if(onsets.length < 4) return empty;
+  const dur = N*frameT;
+  let totalW = 0; for(const o of onsets) totalW += o.w;
+  if(totalW <= 0) return empty;
+  // Tempo: for every candidate period, find the grid phase that explains the
+  // most onset weight. Then take the slowest period that still explains almost
+  // all of it - that is the beat, not a subdivision or a half-time shadow.
+  const cands = [];
+  let maxCov = 0;
+  for(let pi=0; pi<=140; pi++){
+    const p = 0.30 + pi*0.005;
+    let cov = 0, ph = 0;
+    for(let k=0;k<40;k++){
+      const phk = k*p/40; let c = 0;
+      for(const o of onsets){
+        const d = Math.abs((((o.t-phk+p/2)%p)+p)%p - p/2);
+        if(d < p*0.15) c += o.w;
+      }
+      if(c>cov){ cov = c; ph = phk; }
+    }
+    const cv = cov/totalW;
+    cands.push({p, cv, ph});
+    if(cv > maxCov) maxCov = cv;
+  }
+  let pick = cands[0];
+  for(const c of cands) if(c.cv >= maxCov*0.85 && c.p > pick.p) pick = c;
+  // Least-squares refine on the onsets that actually landed on the grid: the
+  // 5ms histogram bucket is not precise enough to hold a beat for 20 seconds.
+  let period = pick.p, phase0 = pick.ph;
+  for(let it=0; it<3; it++){
+    let m=0, sk=0, st=0, skk=0, skt=0;
+    for(const o of onsets){
+      const k = Math.round((o.t-phase0)/period);
+      if(Math.abs(o.t - (phase0 + k*period)) < period*0.2){ m++; sk+=k; st+=o.t; skk+=k*k; skt+=k*o.t; }
+    }
+    if(m < 4) break;
+    const den = m*skk - sk*sk;
+    if(Math.abs(den) < 1e-9) break;
+    const slope = (m*skt - sk*st)/den, icept = (st - slope*sk)/m;
+    if(!(slope > 0.28 && slope < 1.1)) break;
+    period = slope; phase0 = icept;
+  }
+  let phase = ((phase0 % period) + period) % period;
+  const beats = [];
+  for(let t=phase; t<dur-0.05; t+=period) beats.push(+t.toFixed(4));
+  // Song drive per frame: local beat density + section energy vs the median
+  const E = new Float32Array(N);
+  for(let i=0;i<N;i++) E[i] = Elo[i]*0.6 + Ehi[i]*0.4;
+  const k2 = Math.max(1, Math.round(2/frameT));
+  const Esec = new Float32Array(N); { let r2=0; const q=[];
     for(let i=0;i<N;i++){ q.push(E[i]); r2+=E[i]; if(q.length>k2) r2-=q.shift(); Esec[i]=r2/q.length; } }
-  const srtE=[...Esec].sort((a,b)=>a-b); const medE=srtE[Math.floor(srtE.length/2)]||1e-9;
-  const intensity=new Float32Array(N); let lo=0, hi=0;
+  const srt = Array.from(Esec).sort((x,z)=>x-z);
+  const medE = srt[Math.floor(srt.length/2)] || 1e-9;
+  const intensity = new Float32Array(N);
+  let l=0, h=0;
   for(let i=0;i<N;i++){
     const t=i*frameT;
-    while(lo<beats.length && beats[lo]<t-3) lo++;
-    while(hi<beats.length && beats[hi]<=t+3) hi++;
-    const localBpm=(hi-lo)/6*60;
-    const tScore=Math.min(1,Math.max(0,(localBpm-55)/100)); // 55bpm->0, 155bpm->1
-    const eScore=Math.min(1,Math.max(0,(Esec[i]/medE-0.35)/0.9)); // quiet section->0
-    intensity[i]=0.62*tScore+0.38*eScore;
+    while(l<beats.length && beats[l]<t-3) l++;
+    while(h<beats.length && beats[h]<=t+3) h++;
+    const localBpm = (h-l)/6*60;
+    const tScore = Math.min(1, Math.max(0,(localBpm-55)/100));
+    const eScore = Math.min(1, Math.max(0,(Esec[i]/medE-0.35)/0.9));
+    intensity[i] = 0.62*tScore + 0.38*eScore;
   }
-  // smooth over ~1s
-  const sm=new Float32Array(N); const k=Math.max(1,Math.round(1/frameT)); let run=0;
-  const swin=[];
+  const sm = new Float32Array(N); const k = Math.max(1, Math.round(1/frameT)); let run=0; const swin=[];
   for(let i=0;i<N;i++){ swin.push(intensity[i]); run+=intensity[i];
     if(swin.length>k) run-=swin.shift();
     sm[i]=run/swin.length; }
-  return {beats, bpm, intensity:sm, intensityStep:frameT};
+  return {beats, bpm:Math.round(60/period), intensity:sm, intensityStep:frameT, period, phase};
 }
-// Realtime energy-flux onset detector for live audio (mic)
+// Realtime beat tracker for live audio (mic). Two things make fruit land on
+// the beat: the beat has to be found the moment it hits, and it has to be the
+// right beat (not every hi-hat). So: spectral-flux onsets with a self-tuning
+// threshold, a refractory period that follows the song's own tempo, and a
+// phase-locked grid that keeps the groove when a single onset is missed.
 class LiveBeatDetector {
-  constructor(){ this.hist=[]; this.histSum=0; this.lastBeat=-10; this.intervals=[]; this.lastE=0; this.long=[]; this.longSum=0; }
-  feed(energy, t){
-    const flux = Math.max(0, energy - this.lastE); this.lastE = energy;
-    while(this.hist.length && this.hist[0].t < t-1.2){ this.histSum-=this.hist[0].v; this.hist.shift(); }
-    const avg = this.hist.length ? this.histSum/this.hist.length : 0;
-    let beat = false;
-    if(flux > avg*1.6 && flux > 6 && t-this.lastBeat > 0.24){
-      beat = true;
-      if(this.lastBeat>0){ const iv=t-this.lastBeat; if(iv>0.28 && iv<2.0){ this.intervals.push(iv); if(this.intervals.length>24) this.intervals.shift(); } }
-      this.lastBeat = t;
-    }
-    this.hist.push({t, v:flux}); this.histSum+=flux;
-    this.long.push({t, v:flux}); this.longSum+=flux;
-    while(this.long.length && this.long[0].t < t-12){ this.longSum-=this.long[0].v; this.long.shift(); }
-    return beat;
+  constructor(){ this.reset(); }
+  reset(){
+    this.t = 0;
+    this.fluxHist = []; this.fluxSum = 0;
+    this.levelHist = []; this.levelSum = 0;
+    this.prevFlux = 0; this.lastFlux = 0; this.thr = 0;
+    this.lastOnset = -10; this.lastBeat = -10; this.lastPred = -10;
+    this.period = 0; this.nextBeat = 0; this.ivs = [];
+    this.level = 0; this.beats = 0; this.predictedBeats = 0;
   }
-  bpm(){ if(this.intervals.length<4) return 0;
-    const s=[...this.intervals].sort((a,b)=>a-b); let med=s[Math.floor(s.length/2)];
-    while(med<60/200) med*=2; while(med>60/50) med/=2; return Math.round(60/med); }
-  // Overall song drive in [0,1] from tempo (absolute, via BPM) and current
-  // energy vs the recent average. Slow+weak -> ~0, fast+punchy -> ~1.
+  bpm(){
+    if(this.ivs.length < 3) return 0;
+    const s = [...this.ivs].sort((a,b)=>a-b); let med = s[Math.floor(s.length/2)];
+    while(med < 0.32) med *= 2;   // faster than ~190 BPM -> fold to the beat
+    while(med > 1.05) med /= 2;   // slower than ~57 BPM -> fold up
+    return Math.round(60/med);
+  }
+  // Song drive in [0,1]: tempo plus how loud this moment is against the last
+  // few seconds. Slow+quiet -> ~0, fast+punchy -> ~1.
   intensity(){
-    let tScore=0;
-    const b=this.bpm(); if(b) tScore=Math.min(1,Math.max(0,(b-55)/100));
-    const shortAvg = this.hist.length? this.histSum/this.hist.length : 0;
-    const longAvg = this.long.length? this.longSum/this.long.length : 0;
-    const eScore = longAvg>1e-9? Math.min(1,Math.max(0,(shortAvg/longAvg-0.55)/0.9)) : 0;
-    return Math.min(1, Math.max(0, 0.62*tScore + 0.38*eScore));
+    let tScore = 0; const b = this.bpm();
+    if(b) tScore = Math.min(1, Math.max(0, (b-60)/85));
+    let eScore = 0;
+    if(this.levelHist.length){
+      let mx = 0; for(const h of this.levelHist) if(h.v > mx) mx = h.v;
+      if(mx > 1e-4) eScore = Math.min(1, Math.max(0, (this.level/mx - 0.35)/0.6));
+    }
+    return Math.min(1, Math.max(0, 0.6*tScore + 0.4*eScore));
+  }
+  // Is the last few intervals a steady groove? Only then is a predicted beat
+  // (rather than a heard one) trustworthy.
+  steady(){
+    if(this.ivs.length < 4) return false;
+    const s = this.ivs.slice(-5);
+    const m = s.reduce((a,b)=>a+b,0)/s.length;
+    const v = s.reduce((a,b)=>a+(b-m)*(b-m),0)/s.length;
+    return Math.sqrt(v) < m*0.14;
+  }
+  // flux: spectral flux of this frame, level: rms of this frame, t: audio clock
+  feed(flux, level, t){
+    const out = {beat:false, predicted:false};
+    const dt = this.t ? Math.max(0.006, t-this.t) : 0.016;
+    this.t = t;
+    // rolling statistics over the last 1.5s -> a threshold that follows the track
+    this.fluxHist.push({t, v:flux}); this.fluxSum += flux;
+    while(this.fluxHist.length && this.fluxHist[0].t < t-1.5){ this.fluxSum -= this.fluxHist[0].v; this.fluxHist.shift(); }
+    this.levelHist.push({t, v:level}); this.levelSum += level;
+    while(this.levelHist.length && this.levelHist[0].t < t-4){ this.levelSum -= this.levelHist[0].v; this.levelHist.shift(); }
+    const n = this.fluxHist.length || 1;
+    const mean = this.fluxSum/n;
+    let vs = 0; for(const h of this.fluxHist){ const d = h.v-mean; vs += d*d; }
+    this.thr = mean + Math.max(Math.sqrt(vs/n)*1.2, mean*0.55);
+    this.level = this.levelHist.length ? this.levelSum/this.levelHist.length : 0;
+
+    // 1) onset: a peak of spectral flux over the adaptive threshold. The peak
+    //    is confirmed one frame later, so it costs ~16ms and never fires twice.
+    const minGap = this.period ? Math.max(0.18, this.period*0.55) : 0.20;
+    const onset = this.lastFlux > this.thr && this.lastFlux >= this.prevFlux &&
+                  this.lastFlux > flux && (t - this.lastOnset) > minGap;
+    if(onset){
+      const bt = t - dt;                        // the peak happened one frame ago
+      this.lastOnset = bt;
+      // a beat we predicted and now actually hear: lock the grid onto it (no
+      // second group of fruit for the same beat)
+      const confirmed = this.lastPred > -10 && (bt - this.lastPred) > -0.03 &&
+                        (bt - this.lastPred) < (this.period || 0.5)*0.5;
+      if(confirmed){
+        this.lastBeat = bt; this.nextBeat = bt + (this.period || 0); this.lastPred = -10;
+      } else {
+        if(this.lastBeat > -1){
+          const iv = bt - this.lastBeat;
+          if(iv > 0.24 && iv < 2.2){ this.ivs.push(iv); if(this.ivs.length > 12) this.ivs.shift(); }
+        }
+        if(this.ivs.length >= 2){
+          const s = [...this.ivs].sort((a,b)=>a-b);
+          let med = s[Math.floor(s.length/2)];
+          while(med < 0.32) med *= 2;
+          while(med > 1.05) med /= 2;
+          this.period = med;
+        }
+        this.lastBeat = bt;
+        this.nextBeat = bt + (this.period || 0);
+        this.lastPred = -10;
+        this.beats++;
+        out.beat = true;
+      }
+    } else if(this.period && this.steady() && this.level > 0.005 &&
+              t >= this.nextBeat && (t - this.lastBeat) > this.period*0.6){
+      // 2) the grid carries the beat when an onset is missed (quiet kick, phone
+      //    speaker, a hand over the mic): predict it, then stay on the grid
+      this.lastBeat = this.nextBeat;
+      this.nextBeat += this.period;
+      this.lastPred = this.lastBeat;
+      this.predictedBeats++;
+      out.beat = true; out.predicted = true;
+    }
+    this.prevFlux = this.lastFlux; this.lastFlux = flux;
+    return out;
   }
 }
 // BEATDETECT-END
+
+// ============================ MIC PRE-ANALYSIS ============================
+// Tracking one onset at a time is always a guess. So while the game runs, the
+// mic is recorded into a rolling buffer, and every ~9s the last ~20s are
+// analysed offline (in a worker) into a real beat map: the tempo comes from
+// the whole window, the phase from every onset in it. Beats then come off that
+// map, and live onsets only nudge it - which holds the beat far tighter than a
+// frame-by-frame estimate can.
+let micSrc = null, capNode = null, capBuf = null, capIdx = 0, capFilled = 0, capSr = 0, capT = -1;
+let micMap = null, micMapAt = -99, analyzing = false, anaWorker = null, anaSeq = 0;
+
+function startCapture(){
+  if(capNode || !actx || !micSrc) return;
+  try{
+    capSr = actx.sampleRate;
+    capBuf = new Float32Array(Math.round(capSr*28));
+    capIdx = 0; capFilled = 0; capT = actx.currentTime;
+    capNode = actx.createScriptProcessor(4096, 1, 1);
+    const mute = actx.createGain(); mute.gain.value = 0;   // tap only, no feedback
+    micSrc.connect(capNode); capNode.connect(mute); mute.connect(actx.destination);
+    capNode.onaudioprocess = e => {
+      const d = e.inputBuffer.getChannelData(0), n = capBuf.length;
+      for(let i=0;i<d.length;i++){ capBuf[capIdx] = d[i]; capIdx = (capIdx+1)%n; }
+      if(capFilled < n) capFilled = Math.min(n, capFilled + d.length);
+      capT = actx.currentTime;
+    };
+  }catch(err){ capNode = null; }
+}
+function stopCapture(){
+  try{ if(capNode){ capNode.disconnect(); capNode.onaudioprocess = null; } }catch(e){}
+  capNode = null; capBuf = null; micSrc = null; micMap = null; micMapAt = -99; analyzing = false;
+}
+function ensureAnalyzer(){
+  if(anaWorker) return anaWorker;
+  try{
+    const src = 'self.onmessage=function(e){var d=e.data,r=analyzeBeatMap(d.samples,d.sr);'+
+      'self.postMessage({id:d.id,beats:r.beats,bpm:r.bpm,period:r.period});};\n'+analyzeBeatMap.toString()+'\n';
+    anaWorker = new Worker(URL.createObjectURL(new Blob([src],{type:'text/javascript'})));
+    anaWorker.onerror = () => { anaWorker = null; };
+  }catch(err){ anaWorker = null; }
+  return anaWorker;
+}
+function maybeAnalyze(){
+  if(analyzing || !capNode || !capBuf || !actx) return;
+  if(capT - micMapAt < 9) return;                  // re-analyse about every 9s
+  const sr = capSr, n = capBuf.length;
+  const take = Math.min(capFilled, Math.round(sr*20));
+  if(take < sr*6) return;                          // need a few seconds of music
+  const out = new Float32Array(take);
+  const start = ((capIdx - take) % n + n) % n;
+  for(let i=0;i<take;i++) out[i] = capBuf[(start+i)%n];
+  const t0 = capT - take/sr;                       // audio time of out[0]
+  micMapAt = capT; analyzing = true;
+  const finish = r => { analyzing = false; if(r) applyBeatMap(r, t0); };
+  const w = ensureAnalyzer();
+  if(w){
+    const id = ++anaSeq;
+    w.onmessage = e => { if(e.data && e.data.id === id) finish(e.data); };
+    try{ w.postMessage({id, samples: out, sr}, [out.buffer]); return; }catch(err){}
+  }
+  setTimeout(()=>{ finish(analyzeBeatMap(out, sr)); }, 0);
+}
+function applyBeatMap(r, t0){
+  if(!r || !r.beats || r.beats.length < 6 || !r.period) return;
+  const now = actx.currentTime;
+  const last = r.beats[r.beats.length-1] + t0;
+  if(now - last > 3) return;                        // window ended in the past
+  let next = last;
+  while(next < now - 0.02) next += r.period;
+  micMap = { period:r.period, next, built:now };
+  state.bpm = Math.round(60/r.period);
+  $('hBpm').textContent = state.bpm;
+  if(TEST) window.__nf.mapLog.push({t:+now.toFixed(3), period:+r.period.toFixed(4), beats:r.beats.length});
+}
+// is a mapped beat due right now?
+function mapBeatDue(){
+  if(!micMap || !actx) return false;
+  const now = actx.currentTime;
+  if(now - micMap.built > 25){ micMap = null; return false; }   // stale: back to live
+  if(now < micMap.next - 0.010) return false;   // fire within a frame, not a frame late
+  if(now - micMap.next > micMap.period*2.5){ micMap.next = now + micMap.period; return false; }
+  micMap.next += micMap.period;
+  return true;
+}
+// a beat we actually hear pulls the map back onto the music
+function nudgeMap(bt){
+  if(!micMap) return;
+  const p = micMap.period;
+  const nearest = micMap.next - p*Math.round((micMap.next - bt)/p);
+  const err = bt - nearest;
+  if(Math.abs(err) < p*0.3) micMap.next = nearest + p + err*0.45;
+}
 
 // ============================ SPOTIFY (oEmbed link) ============================
 // New Spotify dev apps require Premium + allow only 5 users (Feb 2026 rules),
@@ -275,24 +496,45 @@ async function startMic(){
   actx = actx || new (window.AudioContext||window.webkitAudioContext)();
   await actx.resume();
   const src = actx.createMediaStreamSource(micStream);
-  micAnalyser = actx.createAnalyser(); micAnalyser.fftSize = 1024; micAnalyser.smoothingTimeConstant = 0.3;
+  micSrc = src;
+  micAnalyser = actx.createAnalyser(); micAnalyser.fftSize = 1024;
+  micAnalyser.smoothingTimeConstant = 0;            // no smearing of onsets
+  micAnalyser.minDecibels = -90; micAnalyser.maxDecibels = -10; // headroom so loud music does not clip
   src.connect(micAnalyser);
   liveDet = new LiveBeatDetector();
+  micMap = null; micMapAt = -99; analyzing = false;
+  startCapture();
 }
+let micFreq = null, micTime = null, micPrev = null;
 function pollMicBeat(){
-  if(!micAnalyser) return false;
-  const data = new Uint8Array(micAnalyser.frequencyBinCount);
-  micAnalyser.getByteFrequencyData(data);
-  // bass band energy: bins 1..5 (~45-235Hz @48k)
-  let e=0; for(let i=1;i<=5;i++) e+=data[i]; e/=5;
-  return liveDet.feed(e, actx.currentTime);
+  if(!micAnalyser) return {beat:false, predicted:false};
+  if(!micFreq || micFreq.length !== micAnalyser.frequencyBinCount){
+    micFreq = new Uint8Array(micAnalyser.frequencyBinCount);
+    micPrev = new Uint8Array(micAnalyser.frequencyBinCount);
+    micTime = new Uint8Array(micAnalyser.fftSize);
+  }
+  micAnalyser.getByteFrequencyData(micFreq);
+  micAnalyser.getByteTimeDomainData(micTime);
+  // Spectral flux over the whole spectrum, low bins weighted: the kick carries
+  // most music, but snares and claps still register so the grid locks to them.
+  let flux = 0;
+  for(let i=1;i<micFreq.length;i++){
+    const d = micFreq[i] - micPrev[i];
+    if(d > 0) flux += d * (i < 8 ? 3 : i < 40 ? 1.4 : 0.8);
+  }
+  micPrev.set(micFreq);
+  // loudness, which works even when the spectrum is flat
+  let rms = 0;
+  for(let i=0;i<micTime.length;i+=4){ const v=(micTime[i]-128)/128; rms += v*v; }
+  rms = Math.sqrt(rms/(micTime.length/4));
+  return liveDet.feed(flux, rms, actx.currentTime);
 }
 async function loadSongFile(file){
   actx = actx || new (window.AudioContext||window.webkitAudioContext)();
   const buf = await file.arrayBuffer();
   fileBuffer = await actx.decodeAudioData(buf);
   const mono = fileBuffer.getChannelData(0);
-  const r = detectBeatsOffline(mono, fileBuffer.sampleRate);
+  const r = analyzeBeatMap(mono, fileBuffer.sampleRate);
   fileBeats = r.beats; fileBpm = r.bpm;
   fileIntensity = { values: r.intensity, step: r.intensityStep };
   if(TEST){ window.__nf.lastBeats = r.beats; window.__nf.lastBpm = r.bpm; window.__nf.lastIntensity = Array.from(r.intensity); }
@@ -330,44 +572,102 @@ async function initCamera(){
   $('menuStatus').textContent = 'מפעיל מצלמה ומודל זיהוי יד...';
   const vision = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
   const fileset = await vision.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
-  handLandmarker = await vision.HandLandmarker.createFromOptions(fileset, {
-    baseOptions:{ modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task', delegate:'GPU' },
-    runningMode:'VIDEO', numHands:2 });
-  camStream = await navigator.mediaDevices.getUserMedia({ video:{ facingMode:'user', width:{ideal:640}, height:{ideal:480} }, audio:false });
+  const modelOpts = delegate => ({
+    baseOptions:{ modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task', delegate },
+    runningMode:'VIDEO', numHands:2,
+    // a bit more eager than the defaults: a hand that is half out of frame or
+    // partly blurred by a fast swipe still counts
+    minHandDetectionConfidence:0.4, minHandPresenceConfidence:0.35, minTrackingConfidence:0.35 });
+  try{ handLandmarker = await vision.HandLandmarker.createFromOptions(fileset, modelOpts('GPU')); }
+  catch(e){ handLandmarker = await vision.HandLandmarker.createFromOptions(fileset, modelOpts('CPU')); }
+  // Ask for a stream shaped like the screen, so the visible preview is not a
+  // narrow slice of a wide camera frame (devices that can't do it ignore this).
+  const portrait = innerHeight > innerWidth;
+  camStream = await navigator.mediaDevices.getUserMedia({ video:{ facingMode:'user',
+    width:{ideal: portrait?480:640}, height:{ideal: portrait?640:480},
+    aspectRatio:{ ideal: innerWidth/Math.max(1,innerHeight) } }, audio:false });
   video = document.createElement('video');
   video.srcObject = camStream; video.muted = true; video.playsInline = true;
   await video.play();
   handReady = true;
   $('camNote').classList.remove('hidden');
 }
+// The camera preview is drawn cover-fit and mirrored, so the blade has to be
+// placed with the exact same fit - otherwise it lands somewhere other than the
+// fingertip you can see. (The old mapping stretched the whole camera frame
+// across the screen: on a portrait phone that put the blade roughly 3x off the
+// visible hand and pushed it off-screen near the edges.)
+function camFit(){
+  const vw = (video && video.videoWidth) || 640, vh = (video && video.videoHeight) || 480;
+  const s = Math.max(W/vw, H/vh), dw = vw*s, dh = vh*s;
+  return { dw, dh, ox:(W-dw)/2, oy:(H-dh)/2 };
+}
+function toScreen(u, v){
+  const f = camFit();
+  return { x: f.ox + (1-u)*f.dw, y: f.oy + v*f.dh };
+}
+// One-euro-ish smoothing: follow a fast swipe almost exactly, hold still when
+// the hand is still, so the blade is neither laggy nor jittery.
+const handSmooth = new Map();
+function smoothHand(i, x, y){
+  const now = performance.now();
+  let sm = handSmooth.get(i);
+  if(!sm){ sm = {x, y, t:now}; handSmooth.set(i, sm); return sm; }
+  const dt = Math.max(0.008, (now-sm.t)/1000);
+  const speed = Math.hypot(x-sm.x, y-sm.y)/dt;   // px per second
+  const a = Math.min(0.92, 0.32 + speed/2400);
+  sm.x += (x-sm.x)*a; sm.y += (y-sm.y)*a; sm.t = now;
+  return sm;
+}
+let lastVideoT = -1, lastTips = [], detectCost = 0, detectSkip = 0;
 function detectHands(nowMs){
   if(!handReady || !video || video.readyState < 2) return [];
-  try{
-    const res = handLandmarker.detectForVideo(video, nowMs);
-    const tips = [];
-    if(res && res.landmarks) for(const lm of res.landmarks){
-      if(lm && lm[8]) tips.push({ x:(1-lm[8].x)*W, y:lm[8].y*H }); // mirrored
+  if(video.currentTime === lastVideoT) return lastTips;        // same camera frame
+  if(detectCost > 45 && (detectSkip++ % 2)) return lastTips;   // slow device: every other frame
+  const t0 = performance.now();
+  let res = null;
+  try{ res = handLandmarker.detectForVideo(video, nowMs); }
+  catch(e){ return lastTips; }
+  detectCost = performance.now() - t0;
+  lastVideoT = video.currentTime;
+  const tips = [], raw = [];
+  if(res && res.landmarks){
+    for(const lm of res.landmarks){
+      const a = lm && lm[8], b = lm && lm[12];
+      const ok = p => p && isFinite(p.x) && isFinite(p.y);
+      let u, v;
+      if(ok(a) && ok(b)){ u = a.x*0.65 + b.x*0.35; v = a.y*0.65 + b.y*0.35; }
+      else if(ok(a)){ u = a.x; v = a.y; }
+      else if(ok(b)){ u = b.x; v = b.y; }
+      else continue;
+      tips.push(toScreen(u, v));
+      raw.push({u, v});
     }
-    return tips;
-  }catch(e){ return []; }
+  }
+  if(TEST) window.__nf.rawTips = raw;
+  lastTips = tips;
+  return tips;
 }
 
 // ============================ GAME ENGINE ============================
 const FRUITS = [
-  {e:'🍉', juice:'#e5383b', r:34, pts:10},
-  {e:'🍊', juice:'#ff9f1c', r:30, pts:10},
-  {e:'🍎', juice:'#e5383b', r:30, pts:10},
-  {e:'🍋', juice:'#ffe66d', r:28, pts:10},
-  {e:'🥝', juice:'#80ed99', r:27, pts:10},
-  {e:'🍇', juice:'#9d4edd', r:30, pts:10},
-  {e:'⭐', juice:'#ffd60a', r:26, pts:30, rare:true},
+  {e:'🍉', juice:'#e5383b', r:56, pts:10},
+  {e:'🍊', juice:'#ff9f1c', r:50, pts:10},
+  {e:'🍎', juice:'#e5383b', r:50, pts:10},
+  {e:'🍋', juice:'#ffe66d', r:47, pts:10},
+  {e:'🥝', juice:'#80ed99', r:45, pts:10},
+  {e:'🍇', juice:'#9d4edd', r:50, pts:10},
+  {e:'⭐', juice:'#ffd60a', r:44, pts:30, rare:true},
 ];
+// Fruit are sized for the screen you play on: a phone gets the full bump, a
+// big monitor a little more. (Radii above are the phone reference size.)
+function fruitScale(){ return Math.max(0.9, Math.min(1.35, Math.min(W,H)/760)); }
 const G = 1400; // px/s^2
 const state = {
   running:false, paused:false, score:0, misses:0, sliced:0,
   fruits:[], parts:[], popups:[], blades:new Map(),
   mode:'none', endless:true, diff:'normal', camera:true, autoFreeze:false,
-  startT:0, elapsed:0, lastSpawn:0, spawnEvery:0.9,
+  startT:0, elapsed:0, lastSpawn:0, spawnEvery:0.9, lastBeatSpawn:-10,
   freezeUntil:0, freezeReadyAt:0, freezeUsed:0,
   timed:60, beatFlashT:0, nextSpawnAt:0, curIntensity:0, bpm:0,
 };
@@ -381,16 +681,33 @@ function spawnFruit(){
   const peakY = H*(0.18+Math.random()*0.3);
   const vy = -Math.sqrt(2*G*(H+60-peakY));
   const vx = (W/2 - x)*(Math.random()*0.6)/1.5 + (Math.random()-0.5)*160;
-  state.fruits.push({ x, y:H+50, vx, vy, r:type.r, e:type.e, juice:type.juice,
+  state.fruits.push({ x, y:H+50, vx, vy, r:type.r*fruitScale(), e:type.e, juice:type.juice,
     pts:type.pts||0, rot:Math.random()*6.28, vr:(Math.random()-0.5)*4,
     sliced:false, born:state.elapsed, beat:false });
 }
 // Fruit amount follows the song's overall drive I in [0,1]: slow+weak ->
 // barely one fruit now and then, normal -> a few, fast+bouncy -> a lot.
-function spawnFruitGroup(I){
-  spawnFruit();
-  if(I>0.42 && Math.random()<0.25+0.55*I) spawnFruit();
-  if(I>0.72 && Math.random()<0.2+0.6*I) spawnFruit();
+// A hard ceiling on how much fruit can exist at once and how fast it can
+// arrive. Whatever the music (or a loud room) does to the intensity estimate,
+// this is what stops a sudden wall of fruit.
+const SPAWN_WINDOW = 1.5, SPAWN_WINDOW_CAP = 8, SPAWN_GROUP_MAX = 3;
+const spawnGov = { times:[] };
+function maxActiveFruit(){ return Math.round(Math.max(6, Math.min(9, Math.min(W,H)/85))); }
+function activeFruit(){ let n=0; for(const f of state.fruits) if(!f.sliced) n++; return n; }
+function spawnRoom(t){
+  while(spawnGov.times.length && spawnGov.times[0] < t-SPAWN_WINDOW) spawnGov.times.shift();
+  return Math.max(0, Math.min(SPAWN_WINDOW_CAP - spawnGov.times.length, maxActiveFruit() - activeFruit()));
+}
+function spawnOne(t){ spawnFruit(); spawnGov.times.push(t); }
+// Fruit amount follows the song's overall drive I in [0,1]: slow+weak ->
+// barely one fruit now and then, normal -> a few, fast+bouncy -> a lot.
+function spawnFruitGroup(I, t){
+  let n = 1;
+  if(I>0.55 && Math.random() < 0.35+0.4*I) n++;
+  if(I>0.85 && Math.random() < 0.3+0.4*I) n++;
+  n = Math.min(n, SPAWN_GROUP_MAX, spawnRoom(t));
+  for(let i=0;i<n;i++) spawnOne(t);
+  return n;
 }
 function intensityAt(t){
   if(!fileIntensity) return 0;
@@ -430,16 +747,17 @@ function doFreeze(auto){
 
 // blades (hands / pointers)
 function bladeUpdate(id, x, y, active){
-  let b = state.blades.get(id);
-  if(!b){ b={pts:[]}; state.blades.set(id,b); }
   const now = performance.now();
+  let b = state.blades.get(id);
+  if(!b){ b={pts:[],lastT:now}; state.blades.set(id,b); }
   const prev = b.pts.length? b.pts[b.pts.length-1] : null;
+  // a jump this big is a different hand (or a re-acquired one), not a swipe
+  if(prev && Math.hypot(x-prev.x,y-prev.y) > Math.hypot(W,H)*0.45) b.pts.length = 0;
   b.pts.push({x,y,t:now});
-  while(b.pts.length && now-b.pts[0].t>180) b.pts.shift();
-  if(active && prev){
-    const dist=Math.hypot(x-prev.x,y-prev.y);
-    if(dist>3) sliceCheck(prev.x,prev.y,x,y);
-  }
+  while(b.pts.length && now-b.pts[0].t>240) b.pts.shift();
+  b.lastT = now;
+  const p = b.pts.length>1 ? b.pts[b.pts.length-2] : null;
+  if(active && p && Math.hypot(x-p.x,y-p.y) > 2) sliceCheck(p.x,p.y,x,y);
 }
 function clearBlade(id){ state.blades.delete(id); }
 
@@ -461,44 +779,64 @@ function loop(nowMs){
   state.elapsed += dt;
 
   // camera hands
-  if(state.camera && handReady && !TEST){
+  if(state.camera && handReady && !TEST_NO_CAM){
     const tips = detectHands(nowMs);
     const seen = new Set();
-    tips.forEach((p,i)=>{ seen.add('h'+i); bladeUpdate('h'+i,p.x,p.y,true); });
-    for(const k of [...state.blades.keys()]) if(k[0]==='h' && !seen.has(k)) clearBlade(k);
+    tips.forEach((p,i)=>{ const sm = smoothHand(i,p.x,p.y); const id='h'+i;
+      seen.add(id); bladeUpdate(id, sm.x, sm.y, true); });
+    // a hand that blinks out for a frame keeps its blade for a moment, so one
+    // missed detection no longer cuts a fast swipe in half
+    for(const [k,b] of [...state.blades]) if(k[0]==='h' && !seen.has(k) && performance.now()-b.lastT>200) clearBlade(k);
   }
 
   // beats still flash the dot / update BPM, but fruit no longer spawns per
   // beat: the spawn rate follows the song's overall tempo+energy instead.
-  let beatNow=false;
+  let beatNow=false, beatPredicted=false;
   if(state.mode==='file' && fileBeats){
     while(nextBeatIdx < fileBeats.length && songTime() >= fileBeats[nextBeatIdx]){ nextBeatIdx++; beatNow=true; }
     if(fileBuffer && songTime() > fileBuffer.duration + 2) endGame();
   } else if((state.mode==='mic' || state.mode==='spotify') && micAnalyser){
-    if(pollMicBeat()){
-      beatNow=true;
+    const ev = pollMicBeat();
+    if(ev.beat && !ev.predicted) nudgeMap(actx.currentTime);
+    if(!micMap && ev.beat){
+      beatNow=true; beatPredicted=!!ev.predicted;
       const b=liveDet.bpm(); if(b){ state.bpm=b; $('hBpm').textContent=b; }
     }
+    if(mapBeatDue()){ beatNow=true; beatPredicted=false; }
+    maybeAnalyze();
   }
   if(state.mode==='file' || ((state.mode==='mic' || state.mode==='spotify') && micAnalyser)){
-    // tempo-driven spawner: intensity maps to spawn interval 2.6s -> 0.55s
     const I = state.mode==='file' ? intensityAt(songTime()) : liveDet.intensity();
     state.curIntensity = I;
-    if(state.elapsed >= state.nextSpawnAt){
-      spawnFruitGroup(I);
-      const interval = 2.6 - 2.05*I;
-      state.nextSpawnAt = state.elapsed + interval*(0.8+Math.random()*0.4);
-      if(TEST) window.__nf.spawnLog.push({t:+state.elapsed.toFixed(3), I:+I.toFixed(3)});
+    // Beat-driven: every beat drops a group, and the song's drive decides how
+    // many fruit that beat carries. Slow track -> one, banger -> up to three,
+    // and the governor above decides whether there is room for them.
+    if(beatNow){
+      state.lastBeatSpawn = state.elapsed;
+      const n = spawnFruitGroup(I, state.elapsed);
+      if(TEST) window.__nf.spawnLog.push({t:+state.elapsed.toFixed(3), ac:actx?+actx.currentTime.toFixed(3):0,
+        I:+I.toFixed(3), n, on:beatPredicted?'grid':'beat'});
+    } else if(state.elapsed - state.lastBeatSpawn > 2.2){
+      // nothing found for a while (silence, or a very sparse track): trickle
+      const n = spawnFruitGroup(I*0.4, state.elapsed);
+      state.lastBeatSpawn = state.elapsed;
+      if(TEST && n) window.__nf.spawnLog.push({t:+state.elapsed.toFixed(3), ac:actx?+actx.currentTime.toFixed(3):0,
+        I:+I.toFixed(3), n, on:'trickle'});
     }
   } else {
     // classic spawner
     if(state.elapsed - state.lastSpawn > state.spawnEvery){
       state.lastSpawn = state.elapsed;
-      spawnFruit(); if(Math.random()<(state.diff==='hard'?0.35:0.2)) spawnFruit();
+      let want = 1 + (Math.random()<(state.diff==='hard'?0.35:0.2)?1:0);
+      want = Math.min(want, spawnRoom(state.elapsed));
+      for(let i=0;i<want;i++) spawnOne(state.elapsed);
+      if(TEST) window.__nf.spawnLog.push({t:+state.elapsed.toFixed(3), ac:actx?+actx.currentTime.toFixed(3):0,
+        I:0, n:want, on:'timer'});
       state.spawnEvery = Math.max(state.diff==='hard'?0.42:0.55, state.spawnEvery*0.985);
     }
   }
-  if(beatNow){ state.beatFlashT = 0.15; $('beatDot').style.background='#4cc9f0'; sfx('beat'); }
+  if(beatNow){ state.beatFlashT = 0.15; $('beatDot').style.background='#4cc9f0'; sfx('beat');
+    if(TEST && actx) window.__nf.beatLog.push({ac:+actx.currentTime.toFixed(4), pred:beatPredicted}); }
   if(state.beatFlashT>0){ state.beatFlashT-=rawDt; if(state.beatFlashT<=0) $('beatDot').style.background='#333'; }
 
   // timed mode end
@@ -530,6 +868,7 @@ function loop(nowMs){
   for(let i=state.popups.length-1;i>=0;i--){ const p=state.popups[i];
     p.t+=rawDt; p.y-=40*rawDt; if(p.t>1) state.popups.splice(i,1); }
 
+  if(TEST) window.__nf.samples.push({t:+state.elapsed.toFixed(3), n:state.fruits.filter(f=>!f.sliced).length});
   $('hScore').textContent = state.score;
   // freeze button state
   const fb=$('freezeBtn');
@@ -545,10 +884,9 @@ function draw(nowMs){
   ctx.save();
   // camera background
   if(state.camera && video && handReady){
+    const f = camFit();
     ctx.save(); ctx.scale(-1,1);
-    const vw=video.videoWidth||640, vh=video.videoHeight||480;
-    const s=Math.max(W/vw,H/vh), dw=vw*s, dh=vh*s;
-    ctx.drawImage(video, -(W+dw)/2, (H-dh)/2, dw, dh);
+    ctx.drawImage(video, -f.ox - f.dw, f.oy, f.dw, f.dh);
     ctx.restore();
     ctx.fillStyle='rgba(5,8,18,.45)'; ctx.fillRect(0,0,W,H);
   } else {
@@ -619,7 +957,7 @@ $('fileInput').onchange=async e=>{
 };
 
 async function startGame(){
-  state.camera = $('optCamera').checked && !TEST;
+  state.camera = $('optCamera').checked && !TEST_NO_CAM;
   state.endless = $('optEndless').checked;
   state.diff = $('optDiff').value;
   state.autoFreeze = $('optAutoFreeze').checked;
@@ -649,7 +987,8 @@ async function startGame(){
 
   Object.assign(state,{running:true,paused:false,score:0,misses:0,sliced:0,fruits:[],parts:[],popups:[],
     startT:performance.now(),elapsed:0,lastSpawn:0,spawnEvery:state.diff==='hard'?0.7:0.9,
-    freezeUntil:0,freezeReadyAt:state.diff==='hard'?25:15,nextSpawnAt:0.8,curIntensity:0,bpm:0});
+    freezeUntil:0,freezeReadyAt:state.diff==='hard'?25:15,nextSpawnAt:0.8,curIntensity:0,bpm:0,lastBeatSpawn:-10});
+  spawnGov.times.length = 0;
   $('hScore').textContent='0'; $('hMiss').textContent='0';
   $('hud').classList.remove('hidden');
   $('hBpmBox').classList.toggle('hidden', state.mode==='none'||state.mode==='file');
@@ -661,6 +1000,7 @@ function endGame(){
   if(!state.running) return;
   state.running=false;
   stopFilePlayback();
+  stopCapture();
   if(micStream){ micStream.getTracks().forEach(t=>t.stop()); micStream=null; micAnalyser=null; }
   $('hud').classList.add('hidden'); $('pauseOverlay').classList.add('hidden');
   const nb = state.score>best; if(nb){ best=state.score; localStorage.setItem('nf_best',best); }
@@ -682,7 +1022,11 @@ $('freezeBtn').onclick=()=>doFreeze(false);
 // ============================ TEST HOOKS ============================
 if(TEST){
   window.__nf = {
-    state, lastBeats:[], lastBpm:0, spawnLog:[],
+    state, lastBeats:[], lastBpm:0, spawnLog:[], beatLog:[], samples:[], mapLog:[],
+    getMap(){ return micMap ? {period:+micMap.period.toFixed(4), next:+micMap.next.toFixed(3), built:+micMap.built.toFixed(3)} : null; },
+    toScreen, camFit, detectHands, getBlades(){ const o={}; for(const [k,b] of state.blades) o[k]=b.pts.map(p=>({x:Math.round(p.x),y:Math.round(p.y)})); return o; },
+    getMaxActive(){ return maxActiveFruit(); },
+    getFruitSizes(){ return state.fruits.map(f=>Math.round(f.r)); },
     slicePath(pts){ for(let i=1;i<pts.length;i++) sliceCheck(pts[i-1][0],pts[i-1][1],pts[i][0],pts[i][1]); },
     spawnFruit, startGame, endGame, doFreeze,
     setMusic(m){ musicMode=m; },
